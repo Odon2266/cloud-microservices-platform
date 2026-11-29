@@ -53,6 +53,39 @@ function formatDateTime(iso?: string) {
   });
 }
 
+async function fetchInitialMetrics(
+  nodeList: NodeItem[],
+): Promise<Record<string, MetricItem[]>> {
+  const grouped: Record<string, MetricItem[]> = {};
+  for (const n of nodeList) {
+    grouped[n.id] = [];
+  }
+
+  try {
+    const res = await fetch(`${API_URL}/metrics?limit=60`);
+    if (!res.ok) return grouped;
+
+    const data: MetricItem[] = await res.json();
+    if (!Array.isArray(data)) return grouped;
+
+    const ordered = [...data].sort((a, b) => {
+      const ta = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+      const tb = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+      return ta - tb;
+    });
+
+    for (const item of ordered) {
+      if (!item?.nodeId) continue;
+      if (!grouped[item.nodeId]) grouped[item.nodeId] = [];
+      grouped[item.nodeId] = [...grouped[item.nodeId], item].slice(-20);
+    }
+  } catch {
+    // Si GET /metrics n'est pas exposé, le flux WebSocket prendra le relais
+  }
+
+  return grouped;
+}
+
 function CpuSparkline({
   values,
   threshold,
@@ -170,11 +203,26 @@ export default function DashboardPage() {
         fetch(`${API_URL}/nodes`),
         fetch(`${API_URL}/alerts`),
       ]);
+
+      let loadedNodes: NodeItem[] = [];
       if (nodesRes.ok) {
-        setNodes(await nodesRes.json());
+        loadedNodes = await nodesRes.json();
+        setNodes(loadedNodes);
       }
       if (alertsRes.ok) {
         setAlerts(await alertsRes.json());
+      }
+      if (loadedNodes.length > 0) {
+        const initialHistory = await fetchInitialMetrics(loadedNodes);
+        setMetricsByNode((prev) => {
+          const merged: Record<string, MetricItem[]> = { ...initialHistory };
+          for (const [nodeId, liveList] of Object.entries(prev)) {
+            if (liveList.length > 0) {
+              merged[nodeId] = [...(merged[nodeId] || []), ...liveList].slice(-20);
+            }
+          }
+          return merged;
+        });
       }
     } catch (err) {
       console.error('Erreur chargement initial :', err);
