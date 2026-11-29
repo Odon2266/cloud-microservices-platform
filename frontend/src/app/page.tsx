@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { getTelemetrySocket } from '@/lib/socket';
 
 interface NodeItem {
@@ -40,7 +40,26 @@ type AlertFilter = 'ALL' | 'ACTIVE' | 'RESOLVED';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3000';
 
-function CpuSparkline({ values }: { values: number[] }) {
+function formatDateTime(iso?: string) {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleString('fr-FR', {
+    day: '2-digit',
+    month: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+function CpuSparkline({
+  values,
+  threshold,
+}: {
+  values: number[];
+  threshold: number;
+}) {
   if (values.length < 2) {
     return (
       <p className="small text-secondary mt-3 mb-0">
@@ -51,7 +70,18 @@ function CpuSparkline({ values }: { values: number[] }) {
 
   const width = 320;
   const height = 60;
-  const maxVal = Math.max(100, ...values);
+  const maxVal = Math.max(100, threshold, ...values);
+  const latestVal = values[values.length - 1] ?? 0;
+
+  let strokeColor = '#38bdf8';
+  let badgeClass = 'text-info';
+  if (latestVal >= threshold) {
+    strokeColor = '#f43f5e';
+    badgeClass = 'text-danger';
+  } else if (latestVal >= threshold * 0.8) {
+    strokeColor = '#f59e0b';
+    badgeClass = 'text-warning';
+  }
 
   const coords = values.map((v, idx) => {
     const x = (idx / (values.length - 1)) * width;
@@ -67,15 +97,15 @@ function CpuSparkline({ values }: { values: number[] }) {
   return (
     <div className="mt-3 p-2 rounded border border-secondary-subtle bg-black bg-opacity-50">
       <div className="d-flex justify-content-between small text-secondary mb-1">
-        <span>Historique CPU</span>
-        <span className="text-info fw-semibold">
-          {values[values.length - 1]?.toFixed(1)}%
+        <span>Historique CPU ({values.length} pts)</span>
+        <span className={`${badgeClass} fw-semibold`}>
+          {latestVal.toFixed(1)}%
         </span>
       </div>
       <svg viewBox={`0 0 ${width} ${height}`} className="w-100" style={{ height: '56px' }}>
         <polyline
           fill="none"
-          stroke="#38bdf8"
+          stroke={strokeColor}
           strokeWidth="2.2"
           strokeLinecap="round"
           strokeLinejoin="round"
@@ -130,27 +160,31 @@ export default function DashboardPage() {
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [metricsByNode, setMetricsByNode] = useState<Record<string, MetricItem[]>>({});
   const [connected, setConnected] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [filter, setFilter] = useState<AlertFilter>('ALL');
 
-  useEffect(() => {
-    async function loadInitialData() {
-      try {
-        const [nodesRes, alertsRes] = await Promise.all([
-          fetch(`${API_URL}/nodes`),
-          fetch(`${API_URL}/alerts`),
-        ]);
-        if (nodesRes.ok) {
-          setNodes(await nodesRes.json());
-        }
-        if (alertsRes.ok) {
-          setAlerts(await alertsRes.json());
-        }
-      } catch (err) {
-        console.error('Erreur chargement initial :', err);
+  const loadInitialData = useCallback(async (showSpinner = false) => {
+    if (showSpinner) setRefreshing(true);
+    try {
+      const [nodesRes, alertsRes] = await Promise.all([
+        fetch(`${API_URL}/nodes`),
+        fetch(`${API_URL}/alerts`),
+      ]);
+      if (nodesRes.ok) {
+        setNodes(await nodesRes.json());
       }
+      if (alertsRes.ok) {
+        setAlerts(await alertsRes.json());
+      }
+    } catch (err) {
+      console.error('Erreur chargement initial :', err);
+    } finally {
+      if (showSpinner) setRefreshing(false);
     }
+  }, []);
 
-    loadInitialData();
+  useEffect(() => {
+    loadInitialData(false);
 
     const socket = getTelemetrySocket();
 
@@ -196,7 +230,7 @@ export default function DashboardPage() {
       socket.off('alert.triggered', onAlertTriggered);
       socket.off('alert.resolved', onAlertResolved);
     };
-  }, []);
+  }, [loadInitialData]);
 
   async function handleResolveAlert(alertId: string) {
     try {
@@ -250,13 +284,24 @@ export default function DashboardPage() {
           </p>
         </div>
 
-        <span
-          className={`badge rounded-pill px-3 py-2 fs-6 ${
-            connected ? 'text-bg-success' : 'text-bg-danger'
-          }`}
-        >
-          {connected ? 'WS Connecté' : 'WS Déconnecté'}
-        </span>
+        <div className="d-flex align-items-center gap-2">
+          <button
+            type="button"
+            onClick={() => loadInitialData(true)}
+            disabled={refreshing}
+            className="btn btn-outline-secondary btn-sm text-light"
+          >
+            {refreshing ? 'Actualisation...' : 'Actualiser'}
+          </button>
+
+          <span
+            className={`badge rounded-pill px-3 py-2 ${
+              connected ? 'text-bg-success' : 'text-bg-danger'
+            }`}
+          >
+            {connected ? 'WS Connecté' : 'WS Déconnecté'}
+          </span>
+        </div>
       </header>
 
       {/* Nœuds */}
@@ -316,7 +361,7 @@ export default function DashboardPage() {
                       </p>
                     )}
 
-                    <CpuSparkline values={cpuSeries} />
+                    <CpuSparkline values={cpuSeries} threshold={node.cpuThreshold} />
                   </div>
                 </div>
               </div>
@@ -336,7 +381,7 @@ export default function DashboardPage() {
             {(
               [
                 { key: 'ALL', label: 'Toutes' },
-                { key: 'ACTIVE', label: 'Actives' },
+                { key: 'ACTIVE', label: `Actives (${activeAlertsCount})` },
                 { key: 'RESOLVED', label: 'Résolues' },
               ] as const
             ).map((tab) => (
@@ -364,6 +409,8 @@ export default function DashboardPage() {
           ) : (
             filteredAlerts.map((alert) => {
               const nodeLabel = nodeNameById[alert.nodeId] || alert.nodeId;
+              const formattedDate = formatDateTime(alert.createdAt);
+
               return (
                 <div
                   key={alert.id}
@@ -381,6 +428,9 @@ export default function DashboardPage() {
                         >
                           {alert.isResolved ? 'Résolue' : 'Active'}
                         </small>
+                        {formattedDate && (
+                          <small className="text-secondary">{formattedDate}</small>
+                        )}
                       </div>
                       <p className="mb-0 small text-light">{alert.message}</p>
                     </div>
